@@ -6,13 +6,20 @@ from __future__ import annotations
 import os
 import sys
 import urllib.request
+from copy import deepcopy
 from pathlib import Path
+from urllib.error import HTTPError
 from xml.etree import ElementTree as ET
 
 
 FEED_URL = os.environ.get("ARMORS_FEED_URL")
 PUBLIC_DIR = Path("public")
 SOURCE_FILE = Path("/tmp/armors-source-feed.xml")
+PREVIOUS_FEED_BASE_URL = os.environ.get(
+    "PREVIOUS_FEED_BASE_URL",
+    "https://makuly94.github.io/armors-feed",
+).rstrip("/")
+STOCK_TAGS = {"stock", "stock_quantity", "quantity_in_stock"}
 
 
 def download_source() -> None:
@@ -29,12 +36,56 @@ def download_source() -> None:
                 destination.write(chunk)
 
 
-def build_variant(language: str) -> tuple[int, int]:
+def load_previous_variant(language: str) -> ET.Element | None:
+    """Load the last published feed; it acts as the persistent product catalog."""
+    url = f"{PREVIOUS_FEED_BASE_URL}/armors-feed-{language}.xml"
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "ArmorsFeedSync/1.0", "Cache-Control": "no-cache"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=180) as response:
+            return ET.parse(response).getroot()
+    except HTTPError as error:
+        if error.code == 404:
+            # First publication: there is no previous catalog to compare yet.
+            return None
+        raise
+
+
+def mark_unavailable(offer: ET.Element) -> None:
+    offer.set("available", "false")
+    stock_fields = [child for child in list(offer) if child.tag in STOCK_TAGS]
+    for stock in stock_fields:
+        stock.text = "0"
+    if not stock_fields:
+        ET.SubElement(offer, "stock_quantity").text = "0"
+
+
+def build_variant(language: str) -> tuple[int, int, int, int]:
     tree = ET.parse(SOURCE_FILE)
     root = tree.getroot()
     offers = root.findall(".//offer")
     if not offers:
         raise RuntimeError("The downloaded file contains no <offer> products.")
+
+    offers_container = root.find(".//offers")
+    if offers_container is None:
+        raise RuntimeError("The downloaded XML has no <offers> section.")
+
+    previous_root = load_previous_variant(language)
+    current_ids = {offer.get("id") for offer in offers if offer.get("id")}
+    missing_count = 0
+    low_stock_count = 0
+    if previous_root is not None:
+        for old_offer in previous_root.findall(".//offer"):
+            old_id = old_offer.get("id")
+            if old_id and old_id not in current_ids:
+                unavailable_offer = deepcopy(old_offer)
+                mark_unavailable(unavailable_offer)
+                offers_container.append(unavailable_offer)
+                current_ids.add(old_id)
+                missing_count += 1
 
     missing_ua_descriptions = 0
     for offer in offers:
@@ -61,30 +112,40 @@ def build_variant(language: str) -> tuple[int, int]:
             if ukrainian is not None:
                 offer.remove(ukrainian)
 
-        # Hide products with a low supplier stock only in the Ukrainian feed.
+        # Preserve the existing Ukrainian-feed rule: supplier stock <= 7
+        # is hidden. Also mark it unavailable so importers respect the zero.
         if language == "uk":
-            for stock_name in ("stock", "stock_quantity"):
-                stock = fields.get(stock_name)
-                if stock is not None and stock.text:
-                    try:
-                        if float(stock.text.strip().replace(",", ".")) <= 7:
-                            stock.text = "0"
-                    except ValueError:
-                        # Keep non-numeric stock values unchanged.
-                        pass
+            stock_fields = [child for child in list(offer) if child.tag in STOCK_TAGS]
+            low_stock = False
+            for stock in stock_fields:
+                if not stock.text:
+                    continue
+                try:
+                    if float(stock.text.strip().replace(",", ".")) <= 7:
+                        low_stock = True
+                except ValueError:
+                    continue
+            if low_stock:
+                for stock in stock_fields:
+                    stock.text = "0"
+                offer.set("available", "false")
+                low_stock_count += 1
 
     PUBLIC_DIR.mkdir(parents=True, exist_ok=True)
     destination = PUBLIC_DIR / f"armors-feed-{language}.xml"
     tree.write(destination, encoding="utf-8", xml_declaration=True)
-    return len(offers), missing_ua_descriptions
+    return len(root.findall(".//offer")), missing_ua_descriptions, missing_count, low_stock_count
 
 
 def main() -> int:
     try:
         download_source()
         for language in ("uk", "ru"):
-            count, missing = build_variant(language)
+            count, missing, disappeared, low_stock = build_variant(language)
             message = f"Published {count} products in {language} feed"
+            message += f"; {disappeared} missing from source marked unavailable"
+            if language == "uk":
+                message += f"; {low_stock} products with stock <= 7 marked unavailable"
             if language == "uk" and missing:
                 message += f" ({missing} Ukrainian descriptions use the source-language fallback)"
             print(message)
